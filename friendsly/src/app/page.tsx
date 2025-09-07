@@ -96,9 +96,10 @@ export default function Page() {
   const [queueCount, setQueueCount] = useState(0);
   const [queuePosition, setQueuePosition] = useState(0);
 
-  // Multi-creator states
-  const [currentRoomUrl, setCurrentRoomUrl] = useState("");
-  const [currentRoomName, setCurrentRoomName] = useState("");
+  // Multi-creator states - separated for better isolation
+  const [currentRoomUrl, setCurrentRoomUrl] = useState(""); // For iframe display
+  const [currentRoomName, setCurrentRoomName] = useState(""); // For current session
+  const [myCreatorRoom, setMyCreatorRoom] = useState<{url: string, name: string} | null>(null); // For creator's own room
   const [dailyToken, setDailyToken] = useState("");
   const [viewMode, setViewMode] = useState<"main" | "explore" | "calendar">("main");
   const [liveCreators, setLiveCreators] = useState<any[]>([]);
@@ -152,6 +153,10 @@ export default function Page() {
         setRole("");
         setName("");
         setUserId("");
+        // Reset room state on sign out
+        setCurrentRoomUrl("");
+        setCurrentRoomName("");
+        setMyCreatorRoom(null);
       }
     });
 
@@ -212,19 +217,20 @@ export default function Page() {
                 console.log('🎯 Found creator room:', creatorData.room_url);
                 console.log('🎯 Creator room name:', creatorData.room_name);
                 
-                // Since rooms are public, just set the URL directly
+                // Fan joins this specific room - don't interfere with creator's state
                 setCurrentRoomUrl(creatorData.room_url);
                 setCurrentRoomName(creatorData.room_name);
                 setDailyToken(""); // No token needed for public rooms
                 
-                console.log('🎯 Fan room URL set to:', creatorData.room_url);
-                console.log('🎯 Fan room name set to:', creatorData.room_name);
-                console.log('✅ Set room URL for fan - no token required');
+                console.log('🎯 Fan assigned to room:', creatorData.room_url);
+                console.log('🎯 Fan room name:', creatorData.room_name);
+                console.log('✅ Fan successfully assigned to creator room');
               } else {
                 console.error('❌ Could not find creator room information');
                 console.error('❌ Creator data received:', creatorData);
                 console.error('❌ Creator data array:', creatorDataArray);
                 console.error('❌ Payload received:', payload);
+                console.error('❌ This fan may not be able to join the call');
               }
               
               setIsActive(true);
@@ -335,11 +341,18 @@ export default function Page() {
     if (role !== "host") return;
 
     const fetchQueueCount = async () => {
+      const creatorRoomName = myCreatorRoom?.name || currentRoomName;
+      if (!creatorRoomName) {
+        setQueueCount(0);
+        return;
+      }
+      
       const { count } = await sb
         .from("queue")
         .select("*", { count: 'exact', head: true })
         .eq("status", "queued")
-        .eq("creator_id", userId);
+        .eq("creator_id", userId)
+        .eq("room", creatorRoomName); // Filter by creator's specific room
       
       setQueueCount(count || 0);
     };
@@ -374,21 +387,23 @@ export default function Page() {
     if (role !== "fan" || !userId) return;
 
     const fetchQueuePosition = async () => {
-      // First get the current user's enq_at timestamp and creator_id
-      const { data: currentUser } = await sb
+      // First get the current user's enq_at timestamp, creator_id, and room
+      const { data: queuedUsers } = await sb
         .from("queue")
-        .select("enq_at, creator_id")
+        .select("enq_at, creator_id, room")
         .eq("user_id", userId)
-        .eq("status", "queued")
-        .single();
+        .eq("status", "queued");
+
+      const currentUser = queuedUsers && queuedUsers.length > 0 ? queuedUsers[0] : null;
 
       if (currentUser) {
-        // Count how many people joined before this user in the SAME creator's queue
+        // Count how many people joined before this user in the SAME creator's room
         const { count } = await sb
           .from("queue")
           .select("*", { count: 'exact', head: true })
           .eq("status", "queued")
           .eq("creator_id", currentUser.creator_id)
+          .eq("room", currentUser.room) // Filter by specific room
           .lt("enq_at", currentUser.enq_at);
 
         setQueuePosition(count || 0);
@@ -484,6 +499,9 @@ export default function Page() {
       const roomResult = await createDailyRoom(userId);
       
       if (roomResult.success && roomResult.roomName) {
+        // Set creator's own room state
+        setMyCreatorRoom({ url: roomResult.url, name: roomResult.roomName });
+        // Set current session room (for iframe)
         setCurrentRoomUrl(roomResult.url);
         setCurrentRoomName(roomResult.roomName);
         console.log("✅ Created Daily.co room:", roomResult.url);
@@ -498,6 +516,9 @@ export default function Page() {
         console.log("⚠️ Using fallback room due to creation failure");
         console.log("🎯 Creator fallback room URL set to:", roomResult.url);
         console.log("🎯 Creator fallback room name set to:", roomResult.roomName || "fallback");
+        // Set creator's own room state
+        setMyCreatorRoom({ url: roomResult.url, name: roomResult.roomName || "fallback" });
+        // Set current session room (for iframe)
         setCurrentRoomUrl(roomResult.url);
         setCurrentRoomName(roomResult.roomName || "fallback");
         setDailyToken(""); // No token for fallback room either
@@ -511,7 +532,8 @@ export default function Page() {
         status: "host",
         creator_id: userId,
         room_name: roomResult.roomName,
-        room_url: roomResult.url
+        room_url: roomResult.url,
+        room: roomResult.roomName // Add room identifier for multi-creator support
       }).select();
       
       if (insertError) {
@@ -538,11 +560,13 @@ export default function Page() {
     }
     
     setRole("fan");
+    const roomToJoin = myCreatorRoom?.name || currentRoomName || "";
     const { error } = await sb.from("queue").insert({ 
       user_id: userId, 
       name,
       status: "queued",
-      creator_id: userId // For now, join your own queue (legacy support)
+      creator_id: userId, // For now, join your own queue (legacy support)
+      room: roomToJoin // Add room identifier
     });
     if (error) {
       console.error("Failed to join queue:", error);
@@ -676,29 +700,73 @@ export default function Page() {
 
   // Join a specific creator's queue
   const joinCreatorQueue = async (creatorId: string, creatorName: string) => {
-    // First get the creator's room info
-    const { data: creatorRoom } = await sb
-      .from("queue")
-      .select("room_name, room_url")
-      .eq("creator_id", creatorId)
-      .eq("status", "host")
-      .single();
-    
-    const { error } = await sb.from("queue").insert({
-      user_id: userId,
-      name,
-      status: "queued",
-      creator_id: creatorId,
-      room_name: creatorRoom?.room_name || "",
-      room_url: creatorRoom?.room_url || ""
-    });
-    
-    if (!error) {
-      setRole("fan");
-      setViewMode("main");
-      alert(`Joined ${creatorName}'s queue!`);
-    } else {
-      alert("Failed to join queue. Please try again.");
+    try {
+      console.log(`🎯 Attempting to join ${creatorName}'s queue (${creatorId})`);
+      
+      // First check if user is already in any queue
+      const { data: existingQueue } = await sb
+        .from("queue")
+        .select("*")
+        .eq("user_id", userId)
+        .in("status", ["queued", "active"]);
+      
+      if (existingQueue && existingQueue.length > 0) {
+        console.log("⚠️ User already in a queue, removing from previous queue");
+        // Remove from all previous queues
+        await sb
+          .from("queue")
+          .update({ status: "done", left_at: new Date().toISOString() })
+          .eq("user_id", userId)
+          .in("status", ["queued", "active"]);
+      }
+      
+      // Get the creator's room info (handle multiple host entries)
+      const { data: creatorRooms, error: roomError } = await sb
+        .from("queue")
+        .select("room_name, room_url, room")
+        .eq("creator_id", creatorId)
+        .eq("status", "host")
+        .order("enq_at", { ascending: false })
+        .limit(1);
+      
+      if (roomError) {
+        console.error("❌ Error fetching creator room:", roomError);
+        alert("Could not find creator's room. Please try again.");
+        return;
+      }
+      
+      const creatorRoom = creatorRooms?.[0];
+      if (!creatorRoom) {
+        console.error("❌ Creator room not found");
+        alert(`${creatorName} is not currently live. Please try again later.`);
+        return;
+      }
+      
+      console.log("🏠 Found creator room:", creatorRoom);
+      
+      // Insert into queue
+      const { error: insertError } = await sb.from("queue").insert({
+        user_id: userId,
+        name,
+        status: "queued",
+        creator_id: creatorId,
+        room_name: creatorRoom.room_name || "",
+        room_url: creatorRoom.room_url || "",
+        room: creatorRoom.room || creatorRoom.room_name || "" // Use room field for multi-creator support
+      });
+      
+      if (!insertError) {
+        console.log(`✅ Successfully joined ${creatorName}'s queue`);
+        setRole("fan");
+        setViewMode("main");
+        alert(`Joined ${creatorName}'s queue!`);
+      } else {
+        console.error("❌ Failed to join queue:", insertError);
+        alert(`Failed to join queue: ${insertError.message}`);
+      }
+    } catch (error) {
+      console.error("❌ Unexpected error joining queue:", error);
+      alert("An unexpected error occurred. Please try again.");
     }
   };
 
@@ -709,12 +777,14 @@ export default function Page() {
     try {
       console.log("🔄 nextFan called - Starting transition process");
       
-      // First, check if there are any queued users FOR THIS CREATOR
+      // First, check if there are any queued users FOR THIS CREATOR AND ROOM
+      const queueRoomName = myCreatorRoom?.name || currentRoomName;
       const { data: queuedUsers, error: queueError } = await sb
         .from("queue")
         .select("*")
         .eq("status", "queued")
         .eq("creator_id", userId)
+        .eq("room", queueRoomName) // Filter by creator's specific room
         .order("enq_at", { ascending: true });
       
       console.log("Queued users for this creator:", queuedUsers, "Error:", queueError);
@@ -724,11 +794,13 @@ export default function Page() {
         return;
       }
       
-      // Get current active user FOR THIS CREATOR
+      // Get current active user FOR THIS CREATOR AND ROOM
+      const creatorRoomName = myCreatorRoom?.name || currentRoomName;
       const { data: activeUsers } = await sb.from("queue")
         .select("user_id, name")
         .eq("status", "active")
-        .eq("creator_id", userId);
+        .eq("creator_id", userId)
+        .eq("room", creatorRoomName); // Filter by creator's specific room
       
       const currentActive = activeUsers && activeUsers.length > 0 ? activeUsers[0] : null;
       console.log("Current active user to remove:", currentActive);
@@ -791,11 +863,13 @@ export default function Page() {
         console.error("Error leaving queue:", leaveError);
       }
       
-      // Find next person in queue and promote them
+      // Find next person in the SAME ROOM's queue and promote them
+      const roomToUse = currentRoomName; // Use the room the fan was in
       const { data: nextInQueue } = await sb
         .from("queue")
         .select("*")
         .eq("status", "queued")
+        .eq("room", roomToUse) // Filter by specific room
         .order("enq_at", { ascending: true })
         .limit(1);
       
@@ -1094,8 +1168,8 @@ export default function Page() {
                 {currentDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '5px', textAlign: 'center' }}>
-                {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map(day => (
-                  <div key={day} style={{ fontWeight: 'bold', padding: '5px' }}>{day}</div>
+                {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((day, index) => (
+                  <div key={`day-header-${index}`} style={{ fontWeight: 'bold', padding: '5px' }}>{day}</div>
                 ))}
                 {calendarDays.map((day, index) => (
                   <div
@@ -1318,10 +1392,19 @@ export default function Page() {
           Room Name: {currentRoomName || "No name set"}<br/>
           User Role: {userRole} | Active Role: {role}
         </div>
-        <iframe src={currentRoomUrl} 
-                allow="camera; microphone" style={{width:"100%",height:"87vh",border:0}}
-                onLoad={() => console.log("🎬 Iframe loaded successfully with URL:", currentRoomUrl)}
-                onError={() => console.error("❌ Iframe failed to load URL:", currentRoomUrl)} />
+        {currentRoomUrl ? (
+          <iframe src={currentRoomUrl} 
+                  allow="camera; microphone" style={{width:"100%",height:"87vh",border:0}}
+                  onLoad={() => console.log("🎬 Iframe loaded successfully with URL:", currentRoomUrl)}
+                  onError={() => console.error("❌ Iframe failed to load URL:", currentRoomUrl)} />
+        ) : (
+          <div style={{display:"flex", alignItems:"center", justifyContent:"center", height:"87vh", background:"#f5f5f5"}}>
+            <div style={{textAlign:"center", color:"#666"}}>
+              <h3>Waiting for room...</h3>
+              <p>Please wait while we set up your session.</p>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
