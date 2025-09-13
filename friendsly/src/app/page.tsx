@@ -201,9 +201,9 @@ export default function Page() {
             const newStatus = payload.new.status;
             console.log(`Status changed to: ${newStatus}`);
             if (newStatus === 'active') {
-              console.log('Setting user to active and role to fan');
+              console.log('User promoted to active - setting room URL now');
               
-              // Find the creator's room info (no token needed for public rooms)
+              // Find the creator's room info when promoted to active
               const { data: creatorDataArray } = await sb
                 .from("queue")
                 .select("room_name, room_url")
@@ -214,39 +214,29 @@ export default function Page() {
               const creatorData = creatorDataArray && creatorDataArray.length > 0 ? creatorDataArray[0] : null;
               
               if (creatorData && creatorData.room_url) {
-                console.log('🎯 Found creator room:', creatorData.room_url);
-                console.log('🎯 Creator room name:', creatorData.room_name);
-                
-                // Fan joins this specific room - don't interfere with creator's state
+                console.log('🎯 Setting room URL for active fan:', creatorData.room_url);
                 setCurrentRoomUrl(creatorData.room_url);
                 setCurrentRoomName(creatorData.room_name);
-                setDailyToken(""); // No token needed for public rooms
-                
-                console.log('🎯 Fan assigned to room:', creatorData.room_url);
-                console.log('🎯 Fan room name:', creatorData.room_name);
-                console.log('✅ Fan successfully assigned to creator room');
-              } else {
-                console.error('❌ Could not find creator room information');
-                console.error('❌ Creator data received:', creatorData);
-                console.error('❌ Creator data array:', creatorDataArray);
-                console.error('❌ Payload received:', payload);
-                console.error('❌ This fan may not be able to join the call');
               }
               
               setIsActive(true);
               setRole("fan"); // Ensure role is set when promoted
             } else if (newStatus === 'done') {
-              // Fan was kicked out or finished
-              console.log('Setting user to inactive and clearing role');
+              // Fan was kicked out or finished - immediately remove from call
+              console.log('Fan kicked out - clearing all call state');
               setIsActive(false);
               setRole("");
+              setCurrentRoomUrl(""); // Clear room URL to exit call
+              setCurrentRoomName("");
               setDailyToken(""); // Clear token
             }
           } else if (payload.eventType === 'DELETE') {
-            // Fan was removed from queue
-            console.log('User deleted from queue');
+            // Fan was removed from queue - clear all state
+            console.log('User deleted from queue - clearing all state');
             setIsActive(false);
             setRole("");
+            setCurrentRoomUrl(""); // Clear room URL
+            setCurrentRoomName("");
             setDailyToken(""); // Clear token
           }
         }
@@ -553,11 +543,14 @@ export default function Page() {
     }
   };
 
-  const joinQueue = async () => {
+  const joinQueue = async (targetCreatorId?: string) => {
     if (userRole !== "fan") {
       alert("Only fans can join the queue!");
       return;
     }
+    
+    // If no creator ID provided, this is legacy support (join current room's creator)
+    const creatorToJoin = targetCreatorId || userId;
     
     setRole("fan");
     const roomToJoin = myCreatorRoom?.name || currentRoomName || "";
@@ -565,12 +558,14 @@ export default function Page() {
       user_id: userId, 
       name,
       status: "queued",
-      creator_id: userId, // For now, join your own queue (legacy support)
+      creator_id: creatorToJoin, // Now correctly uses the target creator ID
       room: roomToJoin // Add room identifier
     });
     if (error) {
       console.error("Failed to join queue:", error);
       alert("Failed to join queue. Please try again.");
+    } else {
+      alert("Joined queue successfully!");
     }
   };
 
@@ -744,26 +739,29 @@ export default function Page() {
       
       console.log("🏠 Found creator room:", creatorRoom);
       
-      // Insert into queue
-      const { error: insertError } = await sb.from("queue").insert({
-        user_id: userId,
-        name,
-        status: "queued",
-        creator_id: creatorId,
-        room_name: creatorRoom.room_name || "",
-        room_url: creatorRoom.room_url || "",
-        room: creatorRoom.room || creatorRoom.room_name || "" // Use room field for multi-creator support
-      });
-      
-      if (!insertError) {
-        console.log(`✅ Successfully joined ${creatorName}'s queue`);
-        setRole("fan");
-        setViewMode("main");
-        alert(`Joined ${creatorName}'s queue!`);
-      } else {
-        console.error("❌ Failed to join queue:", insertError);
-        alert(`Failed to join queue: ${insertError.message}`);
-      }
+       // Don't set room URL yet - fans will get it when promoted to active
+       console.log('🎯 Fan will be assigned to room when promoted:', creatorRoom.room_url);
+       
+       // Insert into queue
+       const { error: insertError } = await sb.from("queue").insert({
+         user_id: userId,
+         name,
+         status: "queued",
+         creator_id: creatorId,
+         room_name: creatorRoom.room_name || "",
+         room_url: creatorRoom.room_url || "",
+         room: creatorRoom.room || creatorRoom.room_name || "" // Use room field for multi-creator support
+       });
+       
+       if (!insertError) {
+         console.log(`✅ Successfully joined ${creatorName}'s queue`);
+         setRole("fan");
+         setViewMode("main");
+         alert(`Joined ${creatorName}'s queue! You're now in the room waiting.`);
+       } else {
+         console.error("❌ Failed to join queue:", insertError);
+         alert(`Failed to join queue: ${insertError.message}`);
+       }
     } catch (error) {
       console.error("❌ Unexpected error joining queue:", error);
       alert("An unexpected error occurred. Please try again.");
@@ -822,11 +820,7 @@ export default function Page() {
         console.log(`✅ ${currentActive.name} marked as done - should be removed from call`);
       }
       
-      // Step 2: Wait for current user to be fully disconnected
-      console.log("⏳ Waiting 3 seconds for current user to fully disconnect...");
-      await new Promise(resolve => setTimeout(resolve, 3000));
-      
-      // Step 3: Now admit the next person to the call
+       // Step 2: Immediately admit the next person to the call (no waiting needed)
       const nextUser = queuedUsers[0];
       console.log(`🟢 ADMITTING ${nextUser.name} to the call`);
       
@@ -1361,7 +1355,7 @@ export default function Page() {
     );
   }
 
-  // Active session UI
+  // Active session UI (only show when actually active in a call)
   if (isActive) {
     return (
       <div>
@@ -1484,10 +1478,31 @@ export default function Page() {
                     {creator.profile?.description?.slice(0, 80)}{creator.profile?.description?.length > 80 ? "..." : ""}
                   </div>
 
-                  {/* Quick Stats */}
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", color: "#888" }}>
+                  {/* Quick Stats and Actions */}
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "12px", color: "#888" }}>
                     <span>{creator.availableSlots.length} slots available</span>
-                    <span>Click to view profile →</span>
+                    {creator.isLive ? (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          joinCreatorQueue(creator.creator_id, creator.name);
+                        }}
+                        style={{
+                          padding: "4px 8px",
+                          backgroundColor: "#dc3545",
+                          color: "white",
+                          border: "none",
+                          borderRadius: "3px",
+                          fontSize: "10px",
+                          fontWeight: "bold",
+                          cursor: "pointer"
+                        }}
+                      >
+                        Join Queue
+                      </button>
+                    ) : (
+                      <span>Click to view profile →</span>
+                    )}
                   </div>
                 </div>
               );
@@ -1699,7 +1714,17 @@ export default function Page() {
         </>
       )}
       
-      {role === "fan" && <p>{queuePosition} people in front of you</p>}
+      {role === "fan" && (
+        <div style={{marginTop:"30px", padding:"20px", backgroundColor:"#f8f9fa", borderRadius:"8px", border:"1px solid #dee2e6"}}>
+          <h3 style={{margin:"0 0 10px 0", color:"#495057"}}>🎯 You're in the queue!</h3>
+          <p style={{margin:"0", fontSize:"16px", color:"#6c757d"}}>
+            {queuePosition > 0 ? `${queuePosition} people in front of you` : "You're next in line!"}
+          </p>
+          <p style={{margin:"5px 0 0 0", fontSize:"14px", color:"#868e96"}}>
+            You'll automatically be connected to the call when it's your turn.
+          </p>
+        </div>
+      )}
     </div>
   );
 }
